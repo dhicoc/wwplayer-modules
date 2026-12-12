@@ -88,6 +88,7 @@ var WidgetMetadata = {
 
 // ---------------- 协议常量 ----------------
 var PP_CLIENT_ID = "YNxT9w7GMdWvEOKa";
+var PP_WEB_CLIENT_ID = "YUMx5nI8ZU8Ap8pm";
 var PP_VERSION = "1.53.2";
 var PP_PACKAGE = "com.pikcloud.pikpak";
 var PP_ALGOS = [
@@ -300,7 +301,7 @@ function saveAuthConfigFromParams(params) {
   var nextCfg = {
     accountUser: String(params.accountUser || "").trim(),
     accountPass: String(params.accountPass || ""),
-    refreshToken: String(params.refreshToken || "").trim(),
+    refreshToken: String(params.refreshToken || "").trim().replace(/^['"]+|['"]+$/g, ""),
     saveMode: String(params.saveMode || "smart").trim() || "smart"
   };
   var prev = Widget.storage.get(PP_STORAGE_AUTH_CFG);
@@ -322,7 +323,7 @@ function readAuthConfig() {
   return {
     accountUser: String(cfg.accountUser || "").trim(),
     accountPass: String(cfg.accountPass || ""),
-    refreshToken: String(cfg.refreshToken || "").trim(),
+    refreshToken: String(cfg.refreshToken || "").trim().replace(/^['"]+|['"]+$/g, ""),
     saveMode: String(cfg.saveMode || "smart").trim() || "smart"
   };
 }
@@ -457,12 +458,12 @@ function buildQuery(paramsObj) {
   return sp.toString();
 }
 
-async function ppRequest(session, url, method, bodyObj, allowRetry) {
+async function ppRequest(session, url, method, bodyObj, allowRetry, customClientId) {
   await paceRequest();
   var httpMethod = String(method || "GET").toUpperCase();
   var headers = {
     "User-Agent": buildPikPakUA(session.deviceId),
-    "X-Client-ID": PP_CLIENT_ID,
+    "X-Client-ID": customClientId || (session.accessToken && session.authClientId) || PP_CLIENT_ID,
     "X-Device-ID": session.deviceId,
     "Content-Type": "application/json"
   };
@@ -511,24 +512,33 @@ async function ppRequest(session, url, method, bodyObj, allowRetry) {
   return data;
 }
 
-async function refreshCaptcha(session, action) {
+async function refreshCaptcha(session, action, extraMeta) {
   var ts = String(Date.now());
   var s = PP_CLIENT_ID + PP_VERSION + PP_PACKAGE + session.deviceId + ts;
   for (var i = 0; i < PP_ALGOS.length; i++) {
     s = md5Hex(s + PP_ALGOS[i]);
+  }
+  var meta = {
+    client_version: PP_VERSION,
+    package_name: PP_PACKAGE,
+    user_id: "",
+    timestamp: ts,
+    captcha_sign: "1." + s
+  };
+  if (extraMeta && typeof extraMeta === "object") {
+    var keys = Object.keys(extraMeta);
+    for (var k = 0; k < keys.length; k++) {
+      if (extraMeta[keys[k]] !== undefined && extraMeta[keys[k]] !== null && extraMeta[keys[k]] !== "") {
+        meta[keys[k]] = String(extraMeta[keys[k]]);
+      }
+    }
   }
   var body = {
     action: action,
     captcha_token: session.captchaToken || "",
     client_id: PP_CLIENT_ID,
     device_id: session.deviceId,
-    meta: {
-      client_version: PP_VERSION,
-      package_name: PP_PACKAGE,
-      user_id: "",
-      timestamp: ts,
-      captcha_sign: "1." + s
-    }
+    meta: meta
   };
   var json = await ppRequest(session, PP_USER_ORIGIN + "/v1/shield/captcha/init", "POST", body, false);
   if (!json || !json.captcha_token) {
@@ -795,26 +805,38 @@ async function ensureAuthToken(session) {
     Number(cached.expiresAt || 0) > Date.now()
   ) {
     session.accessToken = String(cached.accessToken);
+    if (cached.clientId) session.authClientId = String(cached.clientId);
     return session.accessToken;
   }
 
   var activeRefresh = (cached && cached.refreshToken) || cfg.refreshToken || "";
   var tokenJson = null;
+  var matchedClientId = (cached && cached.clientId) || PP_CLIENT_ID;
 
   if (activeRefresh) {
-    try {
-      tokenJson = await ppRequest(session, PP_USER_ORIGIN + "/v1/auth/token", "POST", {
-        client_id: PP_CLIENT_ID,
-        grant_type: "refresh_token",
-        refresh_token: activeRefresh
-      }, false);
-    } catch (_) {
-      tokenJson = null;
+    var clientCandidates = [PP_WEB_CLIENT_ID, PP_CLIENT_ID];
+    for (var ci = 0; ci < clientCandidates.length; ci++) {
+      var cid = clientCandidates[ci];
+      try {
+        var resTok = await ppRequest(session, PP_USER_ORIGIN + "/v1/auth/token", "POST", {
+          client_id: cid,
+          grant_type: "refresh_token",
+          refresh_token: activeRefresh
+        }, false, cid);
+        if (resTok && resTok.access_token) {
+          tokenJson = resTok;
+          matchedClientId = cid;
+          break;
+        }
+      } catch (_) {}
     }
   }
 
   if ((!tokenJson || !tokenJson.access_token) && cfg.accountUser && cfg.accountPass) {
-    var cap = await refreshCaptcha(session, "POST:/v1/auth/signin");
+    var capMeta = cfg.accountUser.indexOf("@") >= 0
+      ? { email: cfg.accountUser, username: cfg.accountUser }
+      : { phone_number: cfg.accountUser, username: cfg.accountUser };
+    var cap = await refreshCaptcha(session, "POST:/v1/auth/signin", capMeta);
     tokenJson = await ppRequest(session, PP_USER_ORIGIN + "/v1/auth/signin", "POST", {
       client_id: PP_CLIENT_ID,
       username: cfg.accountUser,
@@ -831,10 +853,12 @@ async function ensureAuthToken(session) {
   var saved = {
     accessToken: String(tokenJson.access_token),
     refreshToken: String(tokenJson.refresh_token || activeRefresh || ""),
+    clientId: matchedClientId,
     expiresAt: Date.now() + (expiresIn - 120) * 1000
   };
   Widget.storage.set(PP_STORAGE_AUTH_TOKEN, saved);
   session.accessToken = saved.accessToken;
+  session.authClientId = matchedClientId;
   return session.accessToken;
 }
 
