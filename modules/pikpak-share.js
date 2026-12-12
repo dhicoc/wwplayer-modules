@@ -8,7 +8,7 @@ var WidgetMetadata = {
   id: "pikpak.share.catalog",
   title: "PikPak 分享",
   description: "支持导入多条 PikPak 分享链接，自动递归深挖任意层级文件夹中的所有视频文件，页面仅呈现纯视频，原画/最高画质优先起播。",
-  version: "2.2.1",
+  version: "2.2.2",
   author: "Migrated from PikPak Share Spider",
   detailCacheDuration: 60,
   globalParams: [
@@ -542,7 +542,7 @@ async function refreshCaptcha(session, action, extraMeta) {
     device_id: session.deviceId,
     meta: meta
   };
-  var json = await ppRequest(session, PP_USER_ORIGIN + "/v1/shield/captcha/init", "POST", body, false);
+  var json = await ppRequest(session, PP_USER_ORIGIN + "/v1/shield/captcha/init", "POST", body, false, PP_CLIENT_ID);
   if (!json || !json.captcha_token) {
     triggerCooldown();
     throw new Error("PikPak 会话令牌初始化失败（可能触发风控或人机验证，已暂停 90 秒）。");
@@ -989,9 +989,13 @@ async function restoreAndFetchPersonalFile(shareCfg, session, fileId, expectedNa
     if (preFiles[p] && preFiles[p].id) existingIds[String(preFiles[p].id)] = true;
   }
 
+  if (!session.passCodeToken) {
+    await fetchShareRoot(shareCfg, session);
+  }
   await ppRequest(session, PP_DRIVE_ORIGIN + "/drive/v1/share/restore", "POST", {
     share_id: shareCfg.shareId,
     pass_code_token: session.passCodeToken || "",
+    ancestor_ids: [],
     file_ids: [fileId],
     parent_id: folderId
   }, true);
@@ -1127,7 +1131,7 @@ function buildSourcesFromFileInfo(shareId, fileId, info, fallbackName, ua, tagPr
   });
 }
 
-async function resolveFilePlaySources(shareCfg, session, fileId, fallbackName) {
+async function resolveFilePlaySources(shareCfg, session, fileId, fallbackName, statusOut) {
   var authCfg = readAuthConfig();
   var hasAuth = hasAuthCredentials(authCfg);
   var ua = buildPikPakUA(session.deviceId);
@@ -1149,7 +1153,10 @@ async function resolveFilePlaySources(shareCfg, session, fileId, fallbackName) {
               true
             );
             var reusedSources = buildSourcesFromFileInfo(shareCfg.shareId, fileId, reusedInfo, fallbackName, ua, "网盘完整");
-            if (reusedSources.length) return reusedSources;
+            if (reusedSources.length) {
+              if (statusOut) statusOut.note = "已复用 WWPlayer_Temp 暂存 · 完整直链";
+              return reusedSources;
+            }
           }
         } catch (_) {}
       }
@@ -1188,14 +1195,25 @@ async function resolveFilePlaySources(shareCfg, session, fileId, fallbackName) {
     if (shouldSave) {
       try {
         loggedIn = Boolean(await ensureAuthToken(session));
-        if (loggedIn) {
+        if (!loggedIn) {
+          if (statusOut) statusOut.note = "登录令牌无效或已过期，已降级游客直链";
+        } else {
           var personalInfo = await restoreAndFetchPersonalFile(shareCfg, session, fileId, String(info.name || fallbackName || ""));
           var personalSources = buildSourcesFromFileInfo(shareCfg.shareId, fileId, personalInfo, fallbackName, ua, "网盘完整");
-          if (personalSources.length) return personalSources;
+          if (personalSources.length) {
+            if (statusOut) statusOut.note = "已转存至 WWPlayer_Temp · 完整直链";
+            return personalSources;
+          }
+          if (statusOut) statusOut.note = "转存后未找到文件，已降级游客直链";
         }
-      } catch (_) {
+      } catch (err) {
         // 若每日转存配额用尽或转存失败，自动优雅降级为分享直链播放，不阻塞起播
+        if (statusOut) {
+          statusOut.note = "转存失败(" + String((err && err.message) || err || "未知错误").slice(0, 60) + ")，已降级游客直链";
+        }
       }
+    } else if (statusOut && durationSec > 0) {
+      statusOut.note = "短片(" + Math.round(durationSec / 60) + "分钟) · 纯游客直连省配额";
     }
   }
 
@@ -1393,13 +1411,15 @@ async function searchCatalog(params) {
 async function loadDetail(link) {
   var parsed = parseVideoLink(link);
   var shareCfg = findShareConfig(parsed.shareId);
+  var statusOut = { note: "" };
   var sources = readCachedDetailSources(parsed.shareId, parsed.fileId);
   if (!sources) {
     var session = loadShareSession(parsed.shareId);
-    sources = await resolveFilePlaySources(shareCfg, session, parsed.fileId, parsed.name);
+    sources = await resolveFilePlaySources(shareCfg, session, parsed.fileId, parsed.name, statusOut);
     writeCachedDetailSources(parsed.shareId, parsed.fileId, sources);
   }
   var descParts = [];
+  if (statusOut.note) descParts.push("[" + statusOut.note + "]");
   if (parsed.dirPath) descParts.push(parsed.dirPath);
   descParts.push(shareCfg.title);
 
