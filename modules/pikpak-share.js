@@ -8,7 +8,7 @@ var WidgetMetadata = {
   id: "pikpak.share.catalog",
   title: "PikPak 分享",
   description: "支持导入多条 PikPak 分享链接，自动递归深挖任意层级文件夹中的所有视频文件，页面仅呈现纯视频，原画/最高画质优先起播。",
-  version: "2.2.4",
+  version: "2.2.5",
   author: "Migrated from PikPak Share Spider",
   detailCacheDuration: 60,
   globalParams: [
@@ -508,10 +508,13 @@ async function ppRequest(session, url, method, bodyObj, allowRetry, customClient
     if (allowRetry) {
       var pathName = new URL(url).pathname;
       await refreshCaptcha(session, httpMethod + ":" + pathName);
-      return ppRequest(session, url, httpMethod, bodyObj, false);
+      return ppRequest(session, url, httpMethod, bodyObj, false, customClientId);
     }
     triggerCooldown();
-    throw new Error("PikPak 触发频率限制或人机验证，已自动暂停 90 秒以降低风控风险。");
+    var reason9 = (data.error_description || data.error || "captcha_invalid");
+    var pathTag = "";
+    try { pathTag = new URL(url).pathname + " "; } catch (_) {}
+    throw new Error("PikPak 验证拒绝(" + pathTag + reason9 + ")");
   }
 
   if (!response.ok) {
@@ -524,16 +527,31 @@ async function ppRequest(session, url, method, bodyObj, allowRetry, customClient
   return data;
 }
 
+function parseJwtSub(jwt) {
+  try {
+    var parts = String(jwt || "").split(".");
+    if (parts.length < 2) return "";
+    var b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4) b64 += "=";
+    var bin = atob(b64);
+    var obj = JSON.parse(bin);
+    return String((obj && (obj.sub || obj.user_id)) || "");
+  } catch (_) {
+    return "";
+  }
+}
+
 async function refreshCaptcha(session, action, extraMeta) {
   var ts = String(Date.now());
   var s = PP_CLIENT_ID + PP_VERSION + PP_PACKAGE + session.deviceId + ts;
   for (var i = 0; i < PP_ALGOS.length; i++) {
     s = md5Hex(s + PP_ALGOS[i]);
   }
+  var uid = String(session.userId || (session.accessToken ? parseJwtSub(session.accessToken) : "") || "");
   var meta = {
     client_version: PP_VERSION,
     package_name: PP_PACKAGE,
-    user_id: "",
+    user_id: uid,
     timestamp: ts,
     captcha_sign: "1." + s
   };
@@ -817,6 +835,7 @@ async function ensureAuthToken(session) {
     Number(cached.expiresAt || 0) > Date.now()
   ) {
     session.accessToken = String(cached.accessToken);
+    session.userId = String(cached.userId || parseJwtSub(cached.accessToken) || "");
     if (cached.clientId) session.authClientId = String(cached.clientId);
     return session.accessToken;
   }
@@ -862,14 +881,17 @@ async function ensureAuthToken(session) {
   }
 
   var expiresIn = Math.max(300, Number(tokenJson.expires_in || 7200));
+  var resolvedUid = String(tokenJson.sub || parseJwtSub(tokenJson.access_token) || "");
   var saved = {
     accessToken: String(tokenJson.access_token),
     refreshToken: String(tokenJson.refresh_token || activeRefresh || ""),
+    userId: resolvedUid,
     clientId: matchedClientId,
     expiresAt: Date.now() + (expiresIn - 120) * 1000
   };
   Widget.storage.set(PP_STORAGE_AUTH_TOKEN, saved);
   session.accessToken = saved.accessToken;
+  session.userId = resolvedUid;
   session.authClientId = matchedClientId;
   return session.accessToken;
 }
