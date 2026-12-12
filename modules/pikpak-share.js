@@ -8,7 +8,7 @@ var WidgetMetadata = {
   id: "pikpak.share.catalog",
   title: "PikPak 分享",
   description: "支持导入多条 PikPak 分享链接，自动递归深挖任意层级文件夹中的所有视频文件，页面仅呈现纯视频，原画/最高画质优先起播。",
-  version: "2.2.2",
+  version: "2.2.3",
   author: "Migrated from PikPak Share Spider",
   detailCacheDuration: 60,
   globalParams: [
@@ -463,17 +463,29 @@ function buildQuery(paramsObj) {
 async function ppRequest(session, url, method, bodyObj, allowRetry, customClientId) {
   await paceRequest();
   var httpMethod = String(method || "GET").toUpperCase();
+  var isAuthTokenUrl = url.indexOf("/v1/auth/token") >= 0;
+  var activeClientId = customClientId || (session.accessToken && session.authClientId) || PP_CLIENT_ID;
+  var isWebPersonal = !isAuthTokenUrl && Boolean(session.accessToken) && activeClientId === PP_WEB_CLIENT_ID && url.indexOf("/v1/shield/captcha/") < 0 && url.indexOf("/drive/v1/share") < 0;
+
   var headers = {
-    "User-Agent": buildPikPakUA(session.deviceId),
-    "X-Client-ID": customClientId || (session.accessToken && session.authClientId) || PP_CLIENT_ID,
-    "X-Device-ID": session.deviceId,
+    "X-Client-ID": activeClientId,
     "Content-Type": "application/json"
   };
-  if (session.captchaToken) {
-    headers["X-Captcha-Token"] = session.captchaToken;
-  }
-  if (session.accessToken && url.indexOf("/v1/auth/") < 0 && url.indexOf("/v1/shield/captcha/") < 0) {
+  if (isAuthTokenUrl) {
+    // Web/Android refresh_token 换取 access_token 时不混入随机安卓 X-Device-ID / X-Captcha-Token，避免被 PikPak 判定设备不匹配
+    headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  } else if (isWebPersonal) {
+    headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     headers["Authorization"] = "Bearer " + session.accessToken;
+  } else {
+    headers["User-Agent"] = buildPikPakUA(session.deviceId);
+    headers["X-Device-ID"] = session.deviceId;
+    if (session.captchaToken) {
+      headers["X-Captcha-Token"] = session.captchaToken;
+    }
+    if (session.accessToken && url.indexOf("/v1/auth/") < 0 && url.indexOf("/v1/shield/captcha/") < 0) {
+      headers["Authorization"] = "Bearer " + session.accessToken;
+    }
   }
 
   var rawBody = bodyObj !== undefined && bodyObj !== null
