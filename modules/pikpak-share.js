@@ -8,7 +8,7 @@ var WidgetMetadata = {
   id: "pikpak.share.catalog",
   title: "PikPak 分享",
   description: "支持导入多条 PikPak 分享链接，自动递归深挖任意层级文件夹中的所有视频文件，页面仅呈现纯视频，原画/最高画质优先起播。",
-  version: "2.2.3",
+  version: "2.2.4",
   author: "Migrated from PikPak Share Spider",
   detailCacheDuration: 60,
   globalParams: [
@@ -464,20 +464,18 @@ async function ppRequest(session, url, method, bodyObj, allowRetry, customClient
   await paceRequest();
   var httpMethod = String(method || "GET").toUpperCase();
   var isAuthTokenUrl = url.indexOf("/v1/auth/token") >= 0;
-  var activeClientId = customClientId || (session.accessToken && session.authClientId) || PP_CLIENT_ID;
-  var isWebPersonal = !isAuthTokenUrl && Boolean(session.accessToken) && activeClientId === PP_WEB_CLIENT_ID && url.indexOf("/v1/shield/captcha/") < 0 && url.indexOf("/drive/v1/share") < 0;
-
   var headers = {
-    "X-Client-ID": activeClientId,
     "Content-Type": "application/json"
   };
+
   if (isAuthTokenUrl) {
-    // Web/Android refresh_token 换取 access_token 时不混入随机安卓 X-Device-ID / X-Captcha-Token，避免被 PikPak 判定设备不匹配
+    // /v1/auth/token 换取 access_token 时使用对应 client_id 且不附带随机安卓 X-Device-ID / X-Captcha-Token
+    headers["X-Client-ID"] = customClientId || PP_WEB_CLIENT_ID;
     headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-  } else if (isWebPersonal) {
-    headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    headers["Authorization"] = "Bearer " + session.accessToken;
   } else {
+    // 所有 Drive API（含个人网盘 /drive/v1/files、/drive/v1/share/restore）统一使用一致的客户端指纹 + X-Captcha-Token，
+    // 否则 PikPak 会返回 error_code=9 (captcha_invalid) 误触发风控提示
+    headers["X-Client-ID"] = customClientId || PP_CLIENT_ID;
     headers["User-Agent"] = buildPikPakUA(session.deviceId);
     headers["X-Device-ID"] = session.deviceId;
     if (session.captchaToken) {
