@@ -8,7 +8,7 @@ var WidgetMetadata = {
   id: "pikpak.share.catalog",
   title: "PikPak 分享",
   description: "支持导入多条 PikPak 分享链接，自动递归深挖任意层级文件夹中的所有视频文件，页面仅呈现纯视频，原画/最高画质优先起播。",
-  version: "2.2.0",
+  version: "2.2.1",
   author: "Migrated from PikPak Share Spider",
   detailCacheDuration: 60,
   globalParams: [
@@ -308,10 +308,12 @@ function saveAuthConfigFromParams(params) {
   var changed = !prev ||
     prev.accountUser !== nextCfg.accountUser ||
     prev.accountPass !== nextCfg.accountPass ||
-    prev.refreshToken !== nextCfg.refreshToken;
+    prev.refreshToken !== nextCfg.refreshToken ||
+    prev.saveMode !== nextCfg.saveMode;
   Widget.storage.set(PP_STORAGE_AUTH_CFG, nextCfg);
   if (changed) {
     Widget.storage.remove(PP_STORAGE_AUTH_TOKEN);
+    Widget.storage.remove(PP_STORAGE_DETAIL_CACHE);
   }
 }
 
