@@ -8,7 +8,7 @@ var WidgetMetadata = {
   id: "pikpak.share.catalog",
   title: "PikPak 分享",
   description: "支持导入多条 PikPak 分享链接，自动递归深挖任意层级文件夹中的所有视频文件，页面仅呈现纯视频，原画/最高画质优先起播。",
-  version: "2.2.5",
+  version: "2.3.0",
   author: "Migrated from PikPak Share Spider",
   detailCacheDuration: 60,
   globalParams: [
@@ -19,35 +19,6 @@ var WidgetMetadata = {
       multiline: true,
       required: true,
       defaultValue: ""
-    },
-    {
-      name: "accountUser",
-      title: "PikPak 账号（可选，邮箱/手机号；留空走游客模式）",
-      type: "string",
-      defaultValue: ""
-    },
-    {
-      name: "accountPass",
-      title: "PikPak 密码（可选，与账号配合使用）",
-      type: "password",
-      defaultValue: ""
-    },
-    {
-      name: "refreshToken",
-      title: "PikPak Refresh Token（可选，优先于账号密码，更稳定）",
-      type: "password",
-      defaultValue: ""
-    },
-    {
-      name: "saveMode",
-      title: "登录后转存策略（留空账号时无效）",
-      type: "enumeration",
-      defaultValue: "smart",
-      enumOptions: [
-        { title: "智能省配额：≤38 分钟纯游客直连，长片才登录转存并滚动清理（推荐）", value: "smart" },
-        { title: "总是自动转存并滚动清理", value: "always" },
-        { title: "仅带登录态直播（不转存）", value: "none" }
-      ]
     }
   ],
   modules: [
@@ -88,7 +59,6 @@ var WidgetMetadata = {
 
 // ---------------- 协议常量 ----------------
 var PP_CLIENT_ID = "YNxT9w7GMdWvEOKa";
-var PP_WEB_CLIENT_ID = "YUMx5nI8ZU8Ap8pm";
 var PP_VERSION = "1.53.2";
 var PP_PACKAGE = "com.pikcloud.pikpak";
 var PP_ALGOS = [
@@ -112,12 +82,6 @@ var PP_STORAGE_SESSION_PREFIX = "pikpak-session:";
 var PP_STORAGE_INDEX_PREFIX = "pikpak-vindex-v2:";
 var PP_STORAGE_DETAIL_CACHE = "pikpak-detail-cache-v1";
 var PP_STORAGE_COOLDOWN = "pikpak-cooldown-until";
-var PP_STORAGE_AUTH_CFG = "pikpak-auth-cfg-v1";
-var PP_STORAGE_AUTH_TOKEN = "pikpak-auth-token-v1";
-var PP_STORAGE_TEMP_STATE = "pikpak-temp-state-v1";
-var PP_TEMP_FOLDER_NAME = "WWPlayer_Temp";
-var PP_SMART_DURATION_SEC = 38 * 60; // 智能模式：≤38 分钟短片纯游客直连（0 登录、0 转存配额），超过才走登录转存防 416
-var PP_TEMP_STALE_MS = 2 * 60 * 60 * 1000; // 2 小时兜底清理残留临时文件
 var PP_INDEX_TTL_MS = 24 * 60 * 60 * 1000; // 24 小时缓存已深挖的视频索引，大幅降低重复扫目录频次
 var PP_DETAIL_CACHE_TTL_MS = 15 * 60 * 1000; // 15 分钟缓存详情播放地址，避免重复点开刷 file_info
 var PP_COOLDOWN_MS = 90 * 1000; // 触发限流/风控后冷却 90 秒，防止继续连发加重风控
@@ -288,54 +252,7 @@ function parseShareLinksText(rawText) {
   return shares;
 }
 
-function saveAuthConfigFromParams(params) {
-  if (!params || typeof params !== "object") return;
-  if (
-    params.accountUser === undefined &&
-    params.accountPass === undefined &&
-    params.refreshToken === undefined &&
-    params.saveMode === undefined
-  ) {
-    return;
-  }
-  var nextCfg = {
-    accountUser: String(params.accountUser || "").trim(),
-    accountPass: String(params.accountPass || ""),
-    refreshToken: String(params.refreshToken || "").trim().replace(/^['"]+|['"]+$/g, ""),
-    saveMode: String(params.saveMode || "smart").trim() || "smart"
-  };
-  var prev = Widget.storage.get(PP_STORAGE_AUTH_CFG);
-  var changed = !prev ||
-    prev.accountUser !== nextCfg.accountUser ||
-    prev.accountPass !== nextCfg.accountPass ||
-    prev.refreshToken !== nextCfg.refreshToken ||
-    prev.saveMode !== nextCfg.saveMode;
-  Widget.storage.set(PP_STORAGE_AUTH_CFG, nextCfg);
-  if (changed) {
-    Widget.storage.remove(PP_STORAGE_AUTH_TOKEN);
-    Widget.storage.remove(PP_STORAGE_DETAIL_CACHE);
-  }
-}
-
-function readAuthConfig() {
-  var cfg = Widget.storage.get(PP_STORAGE_AUTH_CFG);
-  if (!cfg || typeof cfg !== "object") {
-    return { accountUser: "", accountPass: "", refreshToken: "", saveMode: "smart" };
-  }
-  return {
-    accountUser: String(cfg.accountUser || "").trim(),
-    accountPass: String(cfg.accountPass || ""),
-    refreshToken: String(cfg.refreshToken || "").trim().replace(/^['"]+|['"]+$/g, ""),
-    saveMode: String(cfg.saveMode || "smart").trim() || "smart"
-  };
-}
-
-function hasAuthCredentials(cfg) {
-  return Boolean(cfg && (cfg.refreshToken || (cfg.accountUser && cfg.accountPass)));
-}
-
 function saveSharesFromParams(params) {
-  saveAuthConfigFromParams(params);
   var shares = parseShareLinksText(params && params.shareLinks);
   if (shares.length) {
     Widget.storage.set(PP_STORAGE_SHARES, shares);
@@ -460,30 +377,17 @@ function buildQuery(paramsObj) {
   return sp.toString();
 }
 
-async function ppRequest(session, url, method, bodyObj, allowRetry, customClientId) {
+async function ppRequest(session, url, method, bodyObj, allowRetry) {
   await paceRequest();
   var httpMethod = String(method || "GET").toUpperCase();
-  var isAuthTokenUrl = url.indexOf("/v1/auth/token") >= 0;
   var headers = {
+    "User-Agent": buildPikPakUA(session.deviceId),
+    "X-Client-ID": PP_CLIENT_ID,
+    "X-Device-ID": session.deviceId,
     "Content-Type": "application/json"
   };
-
-  if (isAuthTokenUrl) {
-    // /v1/auth/token 换取 access_token 时使用对应 client_id 且不附带随机安卓 X-Device-ID / X-Captcha-Token
-    headers["X-Client-ID"] = customClientId || PP_WEB_CLIENT_ID;
-    headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-  } else {
-    // 所有 Drive API（含个人网盘 /drive/v1/files、/drive/v1/share/restore）统一使用一致的客户端指纹 + X-Captcha-Token，
-    // 否则 PikPak 会返回 error_code=9 (captcha_invalid) 误触发风控提示
-    headers["X-Client-ID"] = customClientId || PP_CLIENT_ID;
-    headers["User-Agent"] = buildPikPakUA(session.deviceId);
-    headers["X-Device-ID"] = session.deviceId;
-    if (session.captchaToken) {
-      headers["X-Captcha-Token"] = session.captchaToken;
-    }
-    if (session.accessToken && url.indexOf("/v1/auth/") < 0 && url.indexOf("/v1/shield/captcha/") < 0) {
-      headers["Authorization"] = "Bearer " + session.accessToken;
-    }
+  if (session.captchaToken) {
+    headers["X-Captcha-Token"] = session.captchaToken;
   }
 
   var rawBody = bodyObj !== undefined && bodyObj !== null
@@ -508,13 +412,10 @@ async function ppRequest(session, url, method, bodyObj, allowRetry, customClient
     if (allowRetry) {
       var pathName = new URL(url).pathname;
       await refreshCaptcha(session, httpMethod + ":" + pathName);
-      return ppRequest(session, url, httpMethod, bodyObj, false, customClientId);
+      return ppRequest(session, url, httpMethod, bodyObj, false);
     }
     triggerCooldown();
-    var reason9 = (data.error_description || data.error || "captcha_invalid");
-    var pathTag = "";
-    try { pathTag = new URL(url).pathname + " "; } catch (_) {}
-    throw new Error("PikPak 验证拒绝(" + pathTag + reason9 + ")");
+    throw new Error("PikPak 触发频率限制或人机验证，已自动暂停 90 秒以降低风控风险。");
   }
 
   if (!response.ok) {
@@ -527,50 +428,26 @@ async function ppRequest(session, url, method, bodyObj, allowRetry, customClient
   return data;
 }
 
-function parseJwtSub(jwt) {
-  try {
-    var parts = String(jwt || "").split(".");
-    if (parts.length < 2) return "";
-    var b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    while (b64.length % 4) b64 += "=";
-    var bin = atob(b64);
-    var obj = JSON.parse(bin);
-    return String((obj && (obj.sub || obj.user_id)) || "");
-  } catch (_) {
-    return "";
-  }
-}
-
-async function refreshCaptcha(session, action, extraMeta) {
+async function refreshCaptcha(session, action) {
   var ts = String(Date.now());
   var s = PP_CLIENT_ID + PP_VERSION + PP_PACKAGE + session.deviceId + ts;
   for (var i = 0; i < PP_ALGOS.length; i++) {
     s = md5Hex(s + PP_ALGOS[i]);
-  }
-  var uid = String(session.userId || (session.accessToken ? parseJwtSub(session.accessToken) : "") || "");
-  var meta = {
-    client_version: PP_VERSION,
-    package_name: PP_PACKAGE,
-    user_id: uid,
-    timestamp: ts,
-    captcha_sign: "1." + s
-  };
-  if (extraMeta && typeof extraMeta === "object") {
-    var keys = Object.keys(extraMeta);
-    for (var k = 0; k < keys.length; k++) {
-      if (extraMeta[keys[k]] !== undefined && extraMeta[keys[k]] !== null && extraMeta[keys[k]] !== "") {
-        meta[keys[k]] = String(extraMeta[keys[k]]);
-      }
-    }
   }
   var body = {
     action: action,
     captcha_token: session.captchaToken || "",
     client_id: PP_CLIENT_ID,
     device_id: session.deviceId,
-    meta: meta
+    meta: {
+      client_version: PP_VERSION,
+      package_name: PP_PACKAGE,
+      user_id: "",
+      timestamp: ts,
+      captcha_sign: "1." + s
+    }
   };
-  var json = await ppRequest(session, PP_USER_ORIGIN + "/v1/shield/captcha/init", "POST", body, false, PP_CLIENT_ID);
+  var json = await ppRequest(session, PP_USER_ORIGIN + "/v1/shield/captcha/init", "POST", body, false);
   if (!json || !json.captcha_token) {
     triggerCooldown();
     throw new Error("PikPak 会话令牌初始化失败（可能触发风控或人机验证，已暂停 90 秒）。");
@@ -822,272 +699,22 @@ function qualityScore(quality, isOriginal, videoType) {
   return s;
 }
 
-// ---------------- PikPak 账号登录、专用临时目录与滚动自动清理 ----------------
-async function ensureAuthToken(session) {
-  var cfg = readAuthConfig();
-  if (!hasAuthCredentials(cfg)) return "";
-
-  var cached = Widget.storage.get(PP_STORAGE_AUTH_TOKEN);
-  if (
-    cached &&
-    typeof cached === "object" &&
-    cached.accessToken &&
-    Number(cached.expiresAt || 0) > Date.now()
-  ) {
-    session.accessToken = String(cached.accessToken);
-    session.userId = String(cached.userId || parseJwtSub(cached.accessToken) || "");
-    if (cached.clientId) session.authClientId = String(cached.clientId);
-    return session.accessToken;
+async function resolveFilePlaySources(shareCfg, session, fileId, fallbackName) {
+  if (!session.captchaToken) {
+    await refreshCaptcha(session, "GET:/drive/v1/share/file_info");
   }
-
-  var activeRefresh = (cached && cached.refreshToken) || cfg.refreshToken || "";
-  var tokenJson = null;
-  var matchedClientId = (cached && cached.clientId) || PP_CLIENT_ID;
-
-  if (activeRefresh) {
-    var clientCandidates = [PP_WEB_CLIENT_ID, PP_CLIENT_ID];
-    for (var ci = 0; ci < clientCandidates.length; ci++) {
-      var cid = clientCandidates[ci];
-      try {
-        var resTok = await ppRequest(session, PP_USER_ORIGIN + "/v1/auth/token", "POST", {
-          client_id: cid,
-          grant_type: "refresh_token",
-          refresh_token: activeRefresh
-        }, false, cid);
-        if (resTok && resTok.access_token) {
-          tokenJson = resTok;
-          matchedClientId = cid;
-          break;
-        }
-      } catch (_) {}
-    }
-  }
-
-  if ((!tokenJson || !tokenJson.access_token) && cfg.accountUser && cfg.accountPass) {
-    var capMeta = cfg.accountUser.indexOf("@") >= 0
-      ? { email: cfg.accountUser, username: cfg.accountUser }
-      : { phone_number: cfg.accountUser, username: cfg.accountUser };
-    var cap = await refreshCaptcha(session, "POST:/v1/auth/signin", capMeta);
-    tokenJson = await ppRequest(session, PP_USER_ORIGIN + "/v1/auth/signin", "POST", {
-      client_id: PP_CLIENT_ID,
-      username: cfg.accountUser,
-      password: cfg.accountPass,
-      captcha_token: cap
-    }, false);
-  }
-
-  if (!tokenJson || !tokenJson.access_token) {
-    return "";
-  }
-
-  var expiresIn = Math.max(300, Number(tokenJson.expires_in || 7200));
-  var resolvedUid = String(tokenJson.sub || parseJwtSub(tokenJson.access_token) || "");
-  var saved = {
-    accessToken: String(tokenJson.access_token),
-    refreshToken: String(tokenJson.refresh_token || activeRefresh || ""),
-    userId: resolvedUid,
-    clientId: matchedClientId,
-    expiresAt: Date.now() + (expiresIn - 120) * 1000
-  };
-  Widget.storage.set(PP_STORAGE_AUTH_TOKEN, saved);
-  session.accessToken = saved.accessToken;
-  session.userId = resolvedUid;
-  session.authClientId = matchedClientId;
-  return session.accessToken;
-}
-
-function readTempState() {
-  var st = Widget.storage.get(PP_STORAGE_TEMP_STATE);
-  if (st && typeof st === "object") {
-    return {
-      folderId: String(st.folderId || ""),
-      items: Array.isArray(st.items) ? st.items : []
-    };
-  }
-  return { folderId: "", items: [] };
-}
-
-function writeTempState(st) {
-  Widget.storage.set(PP_STORAGE_TEMP_STATE, {
-    folderId: String((st && st.folderId) || ""),
-    items: Array.isArray(st && st.items) ? st.items : []
-  });
-}
-
-async function batchDeleteTempFiles(session, fileIds) {
-  var ids = (fileIds || []).filter(function(x) { return Boolean(x); });
-  if (!ids.length || !session.accessToken) return;
-  try {
-    await ppRequest(session, PP_DRIVE_ORIGIN + "/drive/v1/files:batchDelete", "POST", { ids: ids }, true);
-  } catch (_) {}
-}
-
-async function cleanupTrackedTempFiles(session, keepShareKey) {
-  var st = readTempState();
-  if (!st.items.length) return;
-  var toDelete = [];
-  var kept = [];
-  for (var i = 0; i < st.items.length; i++) {
-    var it = st.items[i];
-    if (!it || !it.tempFileId) continue;
-    var key = it.shareId + ":" + it.fileId;
-    if (keepShareKey && key === keepShareKey) {
-      kept.push(it);
-    } else {
-      toDelete.push(it.tempFileId);
-    }
-  }
-  if (toDelete.length) {
-    await batchDeleteTempFiles(session, toDelete);
-    st.items = kept;
-    writeTempState(st);
-  }
-}
-
-async function cleanupStaleTempFilesIfNeeded() {
-  var cfg = readAuthConfig();
-  if (!hasAuthCredentials(cfg) || cfg.saveMode === "none") return;
-  var st = readTempState();
-  if (!st.items.length) return;
-  var now = Date.now();
-  var staleIds = [];
-  var fresh = [];
-  for (var i = 0; i < st.items.length; i++) {
-    var it = st.items[i];
-    if (!it || !it.tempFileId) continue;
-    if (Number(it.savedAt || 0) + PP_TEMP_STALE_MS < now) {
-      staleIds.push(it.tempFileId);
-    } else {
-      fresh.push(it);
-    }
-  }
-  if (!staleIds.length) return;
-  try {
-    var session = loadShareSession("__cleanup__");
-    if (await ensureAuthToken(session)) {
-      await batchDeleteTempFiles(session, staleIds);
-      st.items = fresh;
-      writeTempState(st);
-    }
-  } catch (_) {}
-}
-
-async function ensureTempFolder(session) {
-  var st = readTempState();
-  if (st.folderId) return st.folderId;
-
   var qs = buildQuery({
-    parent_id: "",
-    limit: "100",
-    filters: '{"trashed":{"eq":false},"kind":{"eq":"drive#folder"}}'
-  });
-  var listJson = await ppRequest(session, PP_DRIVE_ORIGIN + "/drive/v1/files?" + qs, "GET", null, true);
-  var files = Array.isArray(listJson && listJson.files) ? listJson.files : [];
-  for (var i = 0; i < files.length; i++) {
-    if (files[i] && files[i].name === PP_TEMP_FOLDER_NAME && files[i].id) {
-      st.folderId = String(files[i].id);
-      writeTempState(st);
-      return st.folderId;
-    }
-  }
-
-  var created = await ppRequest(session, PP_DRIVE_ORIGIN + "/drive/v1/files", "POST", {
-    kind: "drive#folder",
-    name: PP_TEMP_FOLDER_NAME,
-    parent_id: ""
-  }, true);
-  var newId = String((created && ((created.file && created.file.id) || created.id)) || "");
-  if (!newId) throw new Error("创建 PikPak 临时目录失败。");
-  st.folderId = newId;
-  writeTempState(st);
-  return newId;
-}
-
-async function restoreAndFetchPersonalFile(shareCfg, session, fileId, expectedName) {
-  var shareKey = shareCfg.shareId + ":" + fileId;
-  // 先滚动清理上一次转存的临时文件，确保网盘最多只留 1 个临时文件
-  await cleanupTrackedTempFiles(session, shareKey);
-
-  var folderId = await ensureTempFolder(session);
-  var existingIds = Object.create(null);
-  var preQs = buildQuery({
-    parent_id: folderId,
-    limit: "50",
-    filters: '{"trashed":{"eq":false}}'
-  });
-  var preList = await ppRequest(session, PP_DRIVE_ORIGIN + "/drive/v1/files?" + preQs, "GET", null, true);
-  var preFiles = Array.isArray(preList && preList.files) ? preList.files : [];
-  for (var p = 0; p < preFiles.length; p++) {
-    if (preFiles[p] && preFiles[p].id) existingIds[String(preFiles[p].id)] = true;
-  }
-
-  if (!session.passCodeToken) {
-    await fetchShareRoot(shareCfg, session);
-  }
-  await ppRequest(session, PP_DRIVE_ORIGIN + "/drive/v1/share/restore", "POST", {
     share_id: shareCfg.shareId,
-    pass_code_token: session.passCodeToken || "",
-    ancestor_ids: [],
-    file_ids: [fileId],
-    parent_id: folderId
-  }, true);
-
-  var savedFile = null;
-  for (var attempt = 0; attempt < 4; attempt++) {
-    if (attempt > 0) await sleep(900);
-    var postList = await ppRequest(session, PP_DRIVE_ORIGIN + "/drive/v1/files?" + preQs, "GET", null, true);
-    var postFiles = Array.isArray(postList && postList.files) ? postList.files : [];
-    for (var f = 0; f < postFiles.length; f++) {
-      var cand = postFiles[f];
-      if (!cand || !cand.id || cand.kind === "drive#folder") continue;
-      if (!existingIds[String(cand.id)] || (expectedName && cand.name === expectedName)) {
-        savedFile = cand;
-        break;
-      }
-    }
-    if (savedFile) break;
-  }
-
-  if (!savedFile || !savedFile.id) return null;
-
-  var st = readTempState();
-  st.folderId = folderId;
-  st.items = st.items.filter(function(it) { return it && it.tempFileId !== String(savedFile.id); });
-  st.items.push({
-    shareId: shareCfg.shareId,
-    fileId: fileId,
-    tempFileId: String(savedFile.id),
-    savedAt: Date.now()
+    file_id: fileId,
+    pass_code_token: session.passCodeToken || ""
   });
-  writeTempState(st);
-
-  var detailJson = await ppRequest(
-    session,
-    PP_DRIVE_ORIGIN + "/drive/v1/files/" + encodeURIComponent(String(savedFile.id)) + "?thumbnail_size=SIZE_LARGE",
-    "GET",
-    null,
-    true
-  );
-  return detailJson || savedFile;
-}
-
-function extractDurationSec(info) {
-  if (!info || typeof info !== "object") return 0;
-  var meta = info.video_media_metadata || {};
-  var dur = Number(meta.duration || 0);
-  if (dur > 0) return dur;
+  var json = await ppRequest(session, PP_DRIVE_ORIGIN + "/drive/v1/share/file_info?" + qs, "GET", null, true);
+  var info = (json && json.file_info) || {};
+  var fileName = String(info.name || fallbackName || "PikPak");
+  var ua = buildPikPakUA(session.deviceId);
   var medias = Array.isArray(info.medias) ? info.medias : [];
-  for (var i = 0; i < medias.length; i++) {
-    var d = Number((medias[i] && medias[i].video && medias[i].video.duration) || 0);
-    if (d > 0) return d;
-  }
-  return 0;
-}
 
-function buildSourcesFromFileInfo(shareId, fileId, info, fallbackName, ua, tagPrefix) {
-  var fileName = String((info && info.name) || fallbackName || "PikPak");
-  var medias = Array.isArray(info && info.medias) ? info.medias : [];
-  var origMeta = (info && info.video_media_metadata) || {};
+  var origMeta = info.video_media_metadata || {};
   var origW = Number(origMeta.width || 0);
   var origH = Number(origMeta.height || 0);
   if (!origW || !origH) {
@@ -1104,16 +731,15 @@ function buildSourcesFromFileInfo(shareId, fileId, info, fallbackName, ua, tagPr
 
   var rawSources = [];
   var seenUrls = Object.create(null);
-  var prefix = tagPrefix ? (tagPrefix + " · ") : "";
-  var fileSizeText = formatFileSize(info && info.size);
 
-  var origUrl = String((info && info.web_content_link) || "").trim();
+  var origUrl = String(info.web_content_link || "").trim();
   if (/^https?:\/\//i.test(origUrl)) {
     seenUrls[origUrl] = true;
     var origQuality = inferQualityFromText(fileName, origW, origH);
+    var sizeText = formatFileSize(info.size);
     rawSources.push({
-      id: "pp-" + shareId + "-" + fileId + "-orig",
-      name: prefix + "原画" + (fileSizeText ? " · " + fileSizeText : ""),
+      id: "pp-" + shareCfg.shareId + "-" + fileId + "-orig",
+      name: "原画" + (sizeText ? " · " + sizeText : ""),
       url: origUrl,
       quality: origQuality,
       headers: { "User-Agent": ua },
@@ -1121,6 +747,7 @@ function buildSourcesFromFileInfo(shareId, fileId, info, fallbackName, ua, tagPr
     });
   }
 
+  var fileSizeText = formatFileSize(info.size);
   for (var i = 0; i < medias.length; i++) {
     var m = medias[i];
     if (!m || typeof m !== "object") continue;
@@ -1132,8 +759,8 @@ function buildSourcesFromFileInfo(shareId, fileId, info, fallbackName, ua, tagPr
     var isOrigin = Boolean(m.is_origin) || /original/i.test(label);
     var mQuality = inferQualityFromText(label + " " + fileName, mVideo.width, mVideo.height);
     rawSources.push({
-      id: "pp-" + shareId + "-" + fileId + "-m" + (i + 1),
-      name: isOrigin ? (prefix + "原画" + (fileSizeText ? " · " + fileSizeText : "")) : (prefix + label),
+      id: "pp-" + shareCfg.shareId + "-" + fileId + "-m" + (i + 1),
+      name: isOrigin ? ("原画" + (fileSizeText ? " · " + fileSizeText : "")) : label,
       url: mUrl,
       quality: mQuality,
       headers: { "User-Agent": ua },
@@ -1161,95 +788,6 @@ function buildSourcesFromFileInfo(shareId, fileId, info, fallbackName, ua, tagPr
       isDefault: idx === 0
     };
   });
-}
-
-async function resolveFilePlaySources(shareCfg, session, fileId, fallbackName, statusOut) {
-  var authCfg = readAuthConfig();
-  var hasAuth = hasAuthCredentials(authCfg);
-  var ua = buildPikPakUA(session.deviceId);
-  var shareKey = shareCfg.shareId + ":" + fileId;
-
-  // 若本视频正好已暂存在 WWPlayer_Temp，直接登录后复用（0 消耗每日转存配额）
-  if (hasAuth && authCfg.saveMode !== "none") {
-    var st = readTempState();
-    for (var ti = 0; ti < st.items.length; ti++) {
-      var cur = st.items[ti];
-      if (cur && (cur.shareId + ":" + cur.fileId) === shareKey && cur.tempFileId) {
-        try {
-          if (await ensureAuthToken(session)) {
-            var reusedInfo = await ppRequest(
-              session,
-              PP_DRIVE_ORIGIN + "/drive/v1/files/" + encodeURIComponent(cur.tempFileId) + "?thumbnail_size=SIZE_LARGE",
-              "GET",
-              null,
-              true
-            );
-            var reusedSources = buildSourcesFromFileInfo(shareCfg.shareId, fileId, reusedInfo, fallbackName, ua, "网盘完整");
-            if (reusedSources.length) {
-              if (statusOut) statusOut.note = "已复用 WWPlayer_Temp 暂存 · 完整直链";
-              return reusedSources;
-            }
-          }
-        } catch (_) {}
-      }
-    }
-  }
-
-  // 仅在“仅带登录态直播(none)”模式时才提前登录查 share/file_info；
-  // smart 模式下先以纯匿名游客查时长：≤38 分钟直接游客播放，完全不触发账号登录与转存！
-  var loggedIn = false;
-  if (hasAuth && authCfg.saveMode === "none") {
-    try {
-      loggedIn = Boolean(await ensureAuthToken(session));
-    } catch (_) {
-      loggedIn = false;
-    }
-  }
-
-  if (!session.captchaToken) {
-    await refreshCaptcha(session, "GET:/drive/v1/share/file_info");
-  }
-  var qs = buildQuery({
-    share_id: shareCfg.shareId,
-    file_id: fileId,
-    pass_code_token: session.passCodeToken || ""
-  });
-  var json = await ppRequest(session, PP_DRIVE_ORIGIN + "/drive/v1/share/file_info?" + qs, "GET", null, true);
-  var info = (json && json.file_info) || {};
-  var shareSources = buildSourcesFromFileInfo(shareCfg.shareId, fileId, info, fallbackName, ua, "");
-
-  if (hasAuth && authCfg.saveMode !== "none") {
-    var durationSec = extractDurationSec(info);
-    var sizeBytes = Number(info.size || 0);
-    var willHitGuestCap = durationSec > PP_SMART_DURATION_SEC || (durationSec === 0 && sizeBytes > 400 * 1024 * 1024);
-    var shouldSave = authCfg.saveMode === "always" || (authCfg.saveMode === "smart" && willHitGuestCap);
-
-    if (shouldSave) {
-      try {
-        loggedIn = Boolean(await ensureAuthToken(session));
-        if (!loggedIn) {
-          if (statusOut) statusOut.note = "登录令牌无效或已过期，已降级游客直链";
-        } else {
-          var personalInfo = await restoreAndFetchPersonalFile(shareCfg, session, fileId, String(info.name || fallbackName || ""));
-          var personalSources = buildSourcesFromFileInfo(shareCfg.shareId, fileId, personalInfo, fallbackName, ua, "网盘完整");
-          if (personalSources.length) {
-            if (statusOut) statusOut.note = "已转存至 WWPlayer_Temp · 完整直链";
-            return personalSources;
-          }
-          if (statusOut) statusOut.note = "转存后未找到文件，已降级游客直链";
-        }
-      } catch (err) {
-        // 若每日转存配额用尽或转存失败，自动优雅降级为分享直链播放，不阻塞起播
-        if (statusOut) {
-          statusOut.note = "转存失败(" + String((err && err.message) || err || "未知错误").slice(0, 60) + ")，已降级游客直链";
-        }
-      }
-    } else if (statusOut && durationSec > 0) {
-      statusOut.note = "短片(" + Math.round(durationSec / 60) + "分钟) · 纯游客直连省配额";
-    }
-  }
-
-  return shareSources;
 }
 
 // ---------------- 纯视频卡片映射 ----------------
@@ -1341,7 +879,6 @@ async function loadCatalog(params) {
   if (!shares.length) {
     throw new Error("请先在模块设置中填写至少一条 PikPak 分享链接（每行一条）。");
   }
-  await cleanupStaleTempFilesIfNeeded();
   var page = Number(params.page || 1);
   var count = Number(params.count || 20);
   if (!Number.isInteger(page) || page < 1) throw new Error("分页参数 page 必须是正整数。");
@@ -1443,15 +980,13 @@ async function searchCatalog(params) {
 async function loadDetail(link) {
   var parsed = parseVideoLink(link);
   var shareCfg = findShareConfig(parsed.shareId);
-  var statusOut = { note: "" };
   var sources = readCachedDetailSources(parsed.shareId, parsed.fileId);
   if (!sources) {
     var session = loadShareSession(parsed.shareId);
-    sources = await resolveFilePlaySources(shareCfg, session, parsed.fileId, parsed.name, statusOut);
+    sources = await resolveFilePlaySources(shareCfg, session, parsed.fileId, parsed.name);
     writeCachedDetailSources(parsed.shareId, parsed.fileId, sources);
   }
   var descParts = [];
-  if (statusOut.note) descParts.push("[" + statusOut.note + "]");
   if (parsed.dirPath) descParts.push(parsed.dirPath);
   descParts.push(shareCfg.title);
 
